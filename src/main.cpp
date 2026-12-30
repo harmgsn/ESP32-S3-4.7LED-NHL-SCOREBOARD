@@ -3,6 +3,7 @@
 #include <WiFi.h>
 #include <esp_netif.h>
 #include <ESPmDNS.h>
+#include <Preferences.h>
 #include <LittleFS.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -16,6 +17,7 @@
 // =============================================================================
 #define COL_BG          0x0841 // Deep charcoal (#080A0F)
 #define COL_SURFACE     0x10A3 // Elevated card (#12161F)
+#define COL_SURFACE_ALT 0x18E4 // Subtle pill / button (#1A1E29)
 #define COL_BORDER      0x2965 // Crisp subtle border (#2A3142)
 #define COL_ACCENT      0x1A9F // Scheduled badge blue
 #define COL_TEXT        0xFFFF // Pure white
@@ -31,6 +33,28 @@
 #define I2C_SCL       9
 #define CH422G_WR_SET 0x24
 #define CH422G_WR_IO  0x38
+#define GT911_ADDR_1  0x5D
+#define GT911_ADDR_2  0x14
+
+uint8_t gt911Addr = 0;
+uint8_t brightnessPct = 100; // 20..100% software dimming (saved in NVS)
+bool backlightOn = true;
+
+void setBacklight(bool on) {
+  backlightOn = on;
+  Wire.beginTransmission(CH422G_WR_IO);
+  // EXIO1(TP_RST)=1, EXIO2(DISP/BL)=on, EXIO3(LCD_RST)=1, EXIO4(SD_CS)=1
+  Wire.write(on ? 0x1E : 0x1A);
+  Wire.endTransmission();
+}
+
+uint16_t dimColor(uint16_t c) {
+  if (brightnessPct >= 100) return c;
+  uint16_t r = ((c >> 11) & 0x1F) * brightnessPct / 100;
+  uint16_t g = ((c >> 5) & 0x3F) * brightnessPct / 100;
+  uint16_t b = (c & 0x1F) * brightnessPct / 100;
+  return (r << 11) | (g << 5) | b;
+}
 
 void initCH422G() {
   Wire.begin(I2C_SDA, I2C_SCL);
@@ -51,6 +75,59 @@ void initCH422G() {
   Wire.write(0x1E);
   Wire.endTransmission();
   delay(60);
+
+  // Probe GT911 I2C address (0x5D or 0x14)
+  for (uint8_t addr : {GT911_ADDR_1, GT911_ADDR_2}) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      gt911Addr = addr;
+      Serial.printf("GT911 touch found at 0x%02X\n", gt911Addr);
+      break;
+    }
+  }
+}
+
+bool readTouch(int &tx, int &ty) {
+  if (gt911Addr == 0) return false;
+
+  Wire.beginTransmission(gt911Addr);
+  Wire.write(0x81);
+  Wire.write(0x4E);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(gt911Addr, (uint8_t)1) != 1) return false;
+
+  uint8_t status = Wire.read();
+  bool ready = (status & 0x80) != 0;
+  uint8_t count = status & 0x0F;
+  if (!ready) return false;
+
+  bool touched = false;
+  if (count > 0 && count <= 5) {
+    Wire.beginTransmission(gt911Addr);
+    Wire.write(0x81);
+    Wire.write(0x50);
+    if (Wire.endTransmission(false) == 0 && Wire.requestFrom(gt911Addr, (uint8_t)4) == 4) {
+      uint8_t xl = Wire.read();
+      uint8_t xh = Wire.read();
+      uint8_t yl = Wire.read();
+      uint8_t yh = Wire.read();
+      tx = xl | (xh << 8);
+      ty = yl | (yh << 8);
+      if (SCREEN_ROTATION == 2) {
+        tx = 800 - tx;
+        ty = 480 - ty;
+      }
+      touched = true;
+    }
+  }
+
+  Wire.beginTransmission(gt911Addr);
+  Wire.write(0x81);
+  Wire.write(0x4E);
+  Wire.write(0x00);
+  Wire.endTransmission();
+
+  return touched;
 }
 
 Arduino_ESP32RGBPanel *rgbpanel = new Arduino_ESP32RGBPanel(
@@ -118,6 +195,14 @@ bool needsPartialUpdate = false;
 String lastMatchup = "";
 String lastState = "";
 String lastClockStr = "";
+
+enum ActivePage { PAGE_SCOREBOARD = 0, PAGE_BRIGHTNESS = 1 };
+ActivePage activePage = PAGE_SCOREBOARD;
+bool wasTouching = false;
+int touchStartX = 0;
+int touchStartY = 0;
+int touchLastX = 0;
+int touchLastY = 0;
 
 // =============================================================================
 // Time Helpers
@@ -394,9 +479,12 @@ bool drawTeamLogo(const String &abbrev, int x, int y) {
 void drawDynamicFields() {
   if (!currentGame.valid) return;
 
-  gfx->fillRect(100, 106, 600, 48, COL_SURFACE);
-  uint16_t badgeCol = currentGame.isLive ? COL_RED :
-                      ((currentGame.gameState == "FINAL" || currentGame.gameState == "OFF") ? TEAM_PRIMARY_COLOR : COL_ACCENT);
+  uint16_t cSurf = dimColor(COL_SURFACE);
+  uint16_t cTxt  = dimColor(COL_TEXT);
+
+  gfx->fillRect(100, 106, 600, 48, cSurf);
+  uint16_t badgeCol = dimColor(currentGame.isLive ? COL_RED :
+                      ((currentGame.gameState == "FINAL" || currentGame.gameState == "OFF") ? TEAM_PRIMARY_COLOR : COL_ACCENT));
   String badgeText = currentGame.isLive ? ("LIVE  " + currentGame.statusLine) : currentGame.statusLine;
   int bw = badgeText.length() * 18 + 36;
   if (bw < 180) bw = 180;
@@ -404,23 +492,23 @@ void drawDynamicFields() {
   int bx = (gfx->width() - bw) / 2;
   gfx->fillRoundRect(bx, 108, bw, 44, 12, badgeCol);
   gfx->setTextSize(3);
-  gfx->setTextColor(COL_WHITE, badgeCol);
+  gfx->setTextColor(dimColor(COL_WHITE), badgeCol);
   gfx->setCursor(bx + (bw - (int)badgeText.length() * 18) / 2, 118);
   gfx->print(badgeText);
 
   if (currentGame.gameState != "FUT" && currentGame.gameState != "PRE") {
-    uint16_t awayCol = (currentGame.awayAbbrev == TEAM_ABBREV) ? TEAM_ACCENT_COLOR : COL_TEXT;
-    uint16_t homeCol = (currentGame.homeAbbrev == TEAM_ABBREV) ? TEAM_ACCENT_COLOR : COL_TEXT;
+    uint16_t awayCol = (currentGame.awayAbbrev == TEAM_ABBREV) ? dimColor(TEAM_ACCENT_COLOR) : cTxt;
+    uint16_t homeCol = (currentGame.homeAbbrev == TEAM_ABBREV) ? dimColor(TEAM_ACCENT_COLOR) : cTxt;
 
-    gfx->fillRect(90, 266, 140, 72, COL_SURFACE);
+    gfx->fillRect(90, 266, 140, 72, cSurf);
     gfx->setTextSize(8);
-    gfx->setTextColor(awayCol, COL_SURFACE);
+    gfx->setTextColor(awayCol, cSurf);
     String as = String(currentGame.awayScore);
     gfx->setCursor(155 - (as.length() * 24), 270);
     gfx->print(as);
 
-    gfx->fillRect(570, 266, 140, 72, COL_SURFACE);
-    gfx->setTextColor(homeCol, COL_SURFACE);
+    gfx->fillRect(570, 266, 140, 72, cSurf);
+    gfx->setTextColor(homeCol, cSurf);
     String hs = String(currentGame.homeScore);
     gfx->setCursor(640 - (hs.length() * 24), 270);
     gfx->print(hs);
@@ -429,65 +517,71 @@ void drawDynamicFields() {
 
 void drawScoreboardUI(time_t now, bool fullRedraw) {
   String clockStr = formatClock(now);
+  uint16_t cBg    = dimColor(COL_BG);
+  uint16_t cSurf  = dimColor(COL_SURFACE);
+  uint16_t cBord  = dimColor(COL_BORDER);
+  uint16_t cPrim  = dimColor(TEAM_PRIMARY_COLOR);
+  uint16_t cTxt   = dimColor(COL_TEXT);
+  uint16_t cMuted = dimColor(COL_MUTED);
 
   if (fullRedraw) {
-    gfx->fillScreen(COL_BG);
+    gfx->fillScreen(cBg);
     lastClockStr = "";
 
     // Top Header Bar with team primary color accent
-    gfx->fillRect(0, 0, gfx->width(), 62, COL_SURFACE);
-    gfx->fillRect(0, 62, gfx->width(), 3, TEAM_PRIMARY_COLOR);
+    gfx->fillRect(0, 0, gfx->width(), 62, cSurf);
+    gfx->fillRect(0, 62, gfx->width(), 3, cPrim);
 
     // Centered team title
     String title = String(TEAM_NAME);
     gfx->setTextSize(3);
-    gfx->setTextColor(COL_TEXT, COL_SURFACE);
+    gfx->setTextColor(cTxt, cSurf);
     gfx->setCursor((gfx->width() - ((int)title.length() * 18)) / 2, 19);
     gfx->print(title);
 
     // Main Scoreboard Card
-    gfx->fillRoundRect(24, 86, 752, 354, 18, COL_SURFACE);
-    gfx->drawRoundRect(24, 86, 752, 354, 18, COL_BORDER);
-    gfx->fillRoundRect(24, 86, 10, 354, 5, TEAM_PRIMARY_COLOR);
+    gfx->fillRoundRect(24, 86, 752, 354, 18, cSurf);
+    gfx->drawRoundRect(24, 86, 752, 354, 18, cBord);
+    gfx->fillRoundRect(24, 86, 10, 354, 5, cPrim);
 
     if (!currentGame.valid) {
-      gfx->setTextColor(COL_MUTED, COL_SURFACE);
+      gfx->setTextColor(cMuted, cSurf);
       gfx->setTextSize(3);
       gfx->setCursor(64, 225);
       gfx->print(currentGame.errorMsg.length() > 0 ? currentGame.errorMsg : "Loading NHL score...");
     } else {
       // Away team logo (left)
-      uint16_t awayCol = (currentGame.awayAbbrev == TEAM_ABBREV) ? TEAM_ACCENT_COLOR : COL_TEXT;
+      uint16_t awayCol = (currentGame.awayAbbrev == TEAM_ABBREV) ? dimColor(TEAM_ACCENT_COLOR) : cTxt;
       if (!drawTeamLogo(currentGame.awayAbbrev, 108, 162)) {
         gfx->setTextSize(5);
-        gfx->setTextColor(awayCol, COL_SURFACE);
+        gfx->setTextColor(awayCol, cSurf);
         gfx->setCursor(110, 184);
         gfx->print(currentGame.awayAbbrev);
       }
 
       // Home team logo (right)
-      uint16_t homeCol = (currentGame.homeAbbrev == TEAM_ABBREV) ? TEAM_ACCENT_COLOR : COL_TEXT;
+      uint16_t homeCol = (currentGame.homeAbbrev == TEAM_ABBREV) ? dimColor(TEAM_ACCENT_COLOR) : cTxt;
       if (!drawTeamLogo(currentGame.homeAbbrev, 594, 162)) {
         gfx->setTextSize(5);
-        gfx->setTextColor(homeCol, COL_SURFACE);
+        gfx->setTextColor(homeCol, cSurf);
         gfx->setCursor(595, 184);
         gfx->print(currentGame.homeAbbrev);
       }
 
       // Center "@"
       gfx->setTextSize(4);
-      gfx->setTextColor(COL_MUTED, COL_SURFACE);
+      gfx->setTextColor(cMuted, cSurf);
       gfx->setCursor(388, 194);
       gfx->print("@");
 
       if (currentGame.gameState == "FUT" || currentGame.gameState == "PRE") {
         gfx->setTextSize(4);
-        gfx->setTextColor(COL_MUTED, COL_SURFACE);
+        gfx->setTextColor(cMuted, cSurf);
         gfx->setCursor(280, 286);
         gfx->print("SCHEDULED");
       } else {
         gfx->setTextSize(8);
-        gfx->setTextColor(COL_MUTED, COL_SURFACE);
+        gfx->setTextColor(cMuted, cSurf);
         gfx->setCursor(376, 270);
         gfx->print("-");
       }
@@ -496,7 +590,7 @@ void drawScoreboardUI(time_t now, bool fullRedraw) {
 
       // Game date footer
       gfx->setTextSize(2);
-      gfx->setTextColor(COL_MUTED, COL_SURFACE);
+      gfx->setTextColor(cMuted, cSurf);
       String foot = currentGame.gameDate + (currentGame.isLive ? "  |  Auto-updating every 30s" : "");
       gfx->setCursor((gfx->width() - (int)foot.length() * 12) / 2, 384);
       gfx->print(foot);
@@ -506,12 +600,96 @@ void drawScoreboardUI(time_t now, bool fullRedraw) {
   // Blink-free clock update
   if (clockStr != lastClockStr) {
     lastClockStr = clockStr;
-    gfx->setTextColor(COL_TEXT, COL_SURFACE);
+    gfx->setTextColor(cTxt, cSurf);
     gfx->setTextSize(4);
     gfx->setCursor(24, 15);
     while (clockStr.length() < 5) clockStr += ' ';
     gfx->print(clockStr);
   }
+}
+
+// =============================================================================
+// Swipe-Down Brightness Menu (800x480)
+// =============================================================================
+static const int SLIDER_X = 160;
+static const int SLIDER_Y = 200;
+static const int SLIDER_W = 480;
+static const int SLIDER_H = 44;
+
+void saveBrightness() {
+  Preferences p;
+  p.begin("nhl", false);
+  p.putUChar("bright", brightnessPct);
+  p.end();
+}
+
+void loadBrightness() {
+  Preferences p;
+  p.begin("nhl", true);
+  uint8_t v = p.getUChar("bright", 100);
+  p.end();
+  if (v < 20) v = 20;
+  if (v > 100) v = 100;
+  brightnessPct = v;
+}
+
+void drawBrightnessMenu() {
+  gfx->fillScreen(dimColor(COL_BG));
+
+  gfx->fillRect(0, 0, gfx->width(), 62, dimColor(COL_SURFACE));
+  gfx->fillRect(0, 62, gfx->width(), 2, dimColor(TEAM_PRIMARY_COLOR));
+  gfx->setTextSize(3);
+  gfx->setTextColor(dimColor(COL_TEXT), dimColor(COL_SURFACE));
+  gfx->setCursor((gfx->width() - (18 * 18)) / 2, 19);
+  gfx->print("DISPLAY BRIGHTNESS");
+
+  gfx->fillRoundRect(48, 96, 704, 240, 18, dimColor(COL_SURFACE));
+  gfx->drawRoundRect(48, 96, 704, 240, 18, dimColor(COL_BORDER));
+
+  char pctBuf[16];
+  snprintf(pctBuf, sizeof(pctBuf), "%u%%", brightnessPct);
+  gfx->setTextSize(5);
+  gfx->setTextColor(dimColor(TEAM_ACCENT_COLOR), dimColor(COL_SURFACE));
+  gfx->setCursor((gfx->width() - (int)strlen(pctBuf) * 30) / 2, 126);
+  gfx->print(pctBuf);
+
+  gfx->fillRoundRect(76, SLIDER_Y, 64, SLIDER_H, 12, dimColor(COL_SURFACE_ALT));
+  gfx->drawRoundRect(76, SLIDER_Y, 64, SLIDER_H, 12, dimColor(COL_BORDER));
+  gfx->setTextSize(4);
+  gfx->setTextColor(dimColor(COL_TEXT), dimColor(COL_SURFACE_ALT));
+  gfx->setCursor(97, SLIDER_Y + 7);
+  gfx->print("-");
+
+  gfx->fillRoundRect(660, SLIDER_Y, 64, SLIDER_H, 12, dimColor(COL_SURFACE_ALT));
+  gfx->drawRoundRect(660, SLIDER_Y, 64, SLIDER_H, 12, dimColor(COL_BORDER));
+  gfx->setTextSize(4);
+  gfx->setTextColor(dimColor(COL_TEXT), dimColor(COL_SURFACE_ALT));
+  gfx->setCursor(681, SLIDER_Y + 7);
+  gfx->print("+");
+
+  gfx->fillRoundRect(SLIDER_X, SLIDER_Y + 6, SLIDER_W, SLIDER_H - 12, 10, dimColor(COL_BG));
+  gfx->drawRoundRect(SLIDER_X, SLIDER_Y + 6, SLIDER_W, SLIDER_H - 12, 10, dimColor(COL_BORDER));
+  int fillW = ((int)(brightnessPct - 20) * (SLIDER_W - 8)) / 80;
+  if (fillW < 12) fillW = 12;
+  gfx->fillRoundRect(SLIDER_X + 4, SLIDER_Y + 10, fillW, SLIDER_H - 20, 7, dimColor(TEAM_PRIMARY_COLOR));
+
+  gfx->setTextSize(2);
+  gfx->setTextColor(dimColor(COL_MUTED), dimColor(COL_SURFACE));
+  gfx->setCursor(164, 278);
+  gfx->print("Tap slider or +/- to adjust (20-100%)");
+
+  gfx->fillRoundRect(110, 368, 260, 74, 16, dimColor(COL_SURFACE_ALT));
+  gfx->drawRoundRect(110, 368, 260, 74, 16, dimColor(COL_BORDER));
+  gfx->setTextSize(3);
+  gfx->setTextColor(dimColor(COL_MUTED), dimColor(COL_SURFACE_ALT));
+  gfx->setCursor(150, 393);
+  gfx->print("SCREEN OFF");
+
+  gfx->fillRoundRect(430, 368, 260, 74, 16, dimColor(TEAM_PRIMARY_COLOR));
+  gfx->setTextSize(3);
+  gfx->setTextColor(dimColor(COL_WHITE), dimColor(TEAM_PRIMARY_COLOR));
+  gfx->setCursor(524, 393);
+  gfx->print("DONE");
 }
 
 // =============================================================================
@@ -522,6 +700,7 @@ void setup() {
   delay(300);
 
   initCH422G();
+  loadBrightness();
   gfx->begin();
   gfx->fillScreen(COL_BG);
 
@@ -539,6 +718,96 @@ void loop() {
   if (WiFi.status() != WL_CONNECTED) {
     connectWiFi();
     delay(1000);
+    return;
+  }
+
+  int tx = 0, ty = 0;
+  bool touched = readTouch(tx, ty);
+  bool newTap = false;
+  int swipeDir = 0; // 2 = down from top, -2 = up
+
+  if (!backlightOn) {
+    if (touched) {
+      setBacklight(true);
+      wasTouching = true;
+      delay(250);
+    }
+    delay(30);
+    return;
+  }
+
+  if (touched && !wasTouching) {
+    touchStartX = tx;
+    touchStartY = ty;
+    touchLastX = tx;
+    touchLastY = ty;
+  } else if (touched && wasTouching) {
+    touchLastX = tx;
+    touchLastY = ty;
+  } else if (!touched && wasTouching) {
+    int dx = touchLastX - touchStartX;
+    int dy = touchLastY - touchStartY;
+    if (abs(dy) > abs(dx)) {
+      if (touchStartY <= 110 && dy >= 60) {
+        swipeDir = 2;
+      } else if (dy <= -60) {
+        swipeDir = -2;
+      }
+    } else if (abs(dx) < 40 && abs(dy) < 40) {
+      newTap = true;
+    }
+  }
+  wasTouching = touched;
+
+  if (swipeDir == 2 && activePage != PAGE_BRIGHTNESS) {
+    activePage = PAGE_BRIGHTNESS;
+    drawBrightnessMenu();
+    return;
+  }
+
+  if (activePage == PAGE_BRIGHTNESS) {
+    if (swipeDir == -2) {
+      saveBrightness();
+      activePage = PAGE_SCOREBOARD;
+      needsFullRedraw = true;
+      return;
+    }
+    bool changed = false;
+    if (touched && tx >= SLIDER_X && tx <= SLIDER_X + SLIDER_W &&
+        ty >= SLIDER_Y - 24 && ty <= SLIDER_Y + SLIDER_H + 24) {
+      int pct = 20 + ((tx - SLIDER_X) * 80) / SLIDER_W;
+      if (pct < 20) pct = 20;
+      if (pct > 100) pct = 100;
+      if (pct != brightnessPct) {
+        brightnessPct = (uint8_t)pct;
+        changed = true;
+      }
+    }
+    if (newTap) {
+      int bx = touchLastX;
+      int by = touchLastY;
+      if (bx >= 50 && bx <= 155 && by >= SLIDER_Y - 24 && by <= SLIDER_Y + SLIDER_H + 24) {
+        brightnessPct = (brightnessPct > 30) ? (brightnessPct - 10) : 20;
+        changed = true;
+      } else if (bx >= 645 && bx <= 750 && by >= SLIDER_Y - 24 && by <= SLIDER_Y + SLIDER_H + 24) {
+        brightnessPct = (brightnessPct < 90) ? (brightnessPct + 10) : 100;
+        changed = true;
+      } else if (bx >= 100 && bx <= 380 && by >= 358 && by <= 452) {
+        setBacklight(false);
+        delay(250);
+        return;
+      } else if (bx >= 420 && bx <= 700 && by >= 358 && by <= 452) {
+        saveBrightness();
+        activePage = PAGE_SCOREBOARD;
+        needsFullRedraw = true;
+        return;
+      }
+    }
+    if (changed) {
+      drawBrightnessMenu();
+      delay(40);
+    }
+    delay(20);
     return;
   }
 
